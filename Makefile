@@ -88,7 +88,7 @@ $(TARGET): $(UI_OBJ) $(APP_OBJ)
 test-codec:
 	@mkdir -p $(BUILD_DIR)
 	$(CC) -std=$(STD) -Wall -Wextra -Wpedantic -D_GNU_SOURCE -DUI_SOCKS5_STANDALONE_CODEC \
-	      -O2 -Isrc src/socks5.c tests/test_socks5_codec.c -o $(TEST_BIN)
+	      -O2 -Isrc src/socks5.c src/config.c tests/test_socks5_codec.c -o $(TEST_BIN)
 	./$(TEST_BIN)
 
 test: test-codec

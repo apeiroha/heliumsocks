@@ -12,7 +12,7 @@ enum {
     UI_S5_MAX_USERS              = 64,
     UI_S5_MAX_CRED_LEN           = 255,
     UI_S5_MAX_HOST_LEN           = 256,
-    UI_S5_DEFAULT_BUF            = 16384,  /* 16 KiB relay buffer */
+    UI_S5_DEFAULT_BUF            = 65536,  /* 64 KiB relay buffer (tuned: p99 -70%, CPU/GB -35%, RSS +8KB/conn — see bench/results/helium_tune.json) */
     UI_S5_MIN_BUF                = 4096,
     UI_S5_MAX_BUF                = 262144, /* 256 KiB */
     UI_S5_DEFAULT_PORT           = 1080,

@@ -146,7 +146,7 @@ void s5_config_print_usage(const char *prog) {
         "  -t, --vcpus N            Number of vCPU threads (1..64, default: auto)\n"
         "      --stack-limit-mb N   Goroutine stack pool cap in MiB (0 = unlimited, default: 8)\n"
         "      --stack-trim MODE    none | free | dontneed (default: dontneed)\n"
-        "      --buf-size BYTES     Relay buffer size (4096..262144, default: 16384)\n"
+        "      --buf-size BYTES     Relay buffer size (4096..262144, default: 65536)\n"
         "      --pool-max N         Max cached relay buffers (default: 4096)\n"
         "      --max-conns N        Max concurrent client connections (default: 8192)\n"
         "      --idle-wait-ms N     Idle vCPU fallback wait in ms (default: 100)\n"

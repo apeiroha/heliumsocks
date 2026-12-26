@@ -19,7 +19,7 @@
 - **低内存与高性能设计**
   - 依托 `apeiroha/ui` 的 `io_uring` 异步 I/O 与 work-stealing 调度器。
   - 默认启用 `UI_STACK_TRIM_DONTNEED` 与 `--stack-limit-mb 8` 栈池上限，防止空闲 RSS 持续膨胀。
-  - 有界中继缓冲池（默认 16 KiB × 4096 上限）复用意图缓冲，避免频繁 `malloc/free`。
+  - 有界中继缓冲池（默认 64 KiB × 4096 上限）复用意图缓冲，避免频繁 `malloc/free`。
   - TCP 中继每个连接只额外派生 1 个协程，另一方向复用当前协程栈，直接减半协程栈开销。
   - 使用 `ui_TryGo1` + `--max-conns` 实现优雅过载保护（load shedding）。
 
@@ -83,7 +83,7 @@ sudo setcap cap_net_raw+ep ./build/ui-socks5
 ./build/ui-socks5 -l 0.0.0.0 -p 1080 -i eth1 \
   -u alice:s3cr3t -u bob:p4ss \
   --vcpus 2 --stack-trim dontneed --stack-limit-mb 4 \
-  --buf-size 16384 --pool-max 1024 --max-conns 4096
+  --buf-size 65536 --pool-max 1024 --max-conns 4096
 ```
 
 无权限回退或显式源 IP 绑定：
