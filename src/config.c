@@ -1,4 +1,5 @@
 #include "config.h"
+#include <stdatomic.h>
 
 #include <errno.h>
 #include <getopt.h>
@@ -11,11 +12,11 @@
 static _Atomic int g_log_level = (int)S5_LOG_INFO;
 
 void s5_log_set_level(s5_log_level_t level) {
-    __atomic_store_n(&g_log_level, (int)level, __ATOMIC_RELAXED);
+    atomic_store_explicit(&g_log_level, (int)level, memory_order_relaxed);
 }
 
 void s5_log(s5_log_level_t level, const char *fmt, ...) {
-    if ((int)level > __atomic_load_n(&g_log_level, __ATOMIC_RELAXED)) {
+    if ((int)level > atomic_load_explicit(&g_log_level, memory_order_relaxed)) {
         return;
     }
 

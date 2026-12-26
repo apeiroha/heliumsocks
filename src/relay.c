@@ -1,4 +1,5 @@
 #include "relay.h"
+#include <stdatomic.h>
 #include "socks5.h"
 #include "ui.h"
 
@@ -10,7 +11,7 @@ int s5_bufpool_init(s5_bufpool_t *pool, size_t buf_size, uint32_t max_cached) {
     if (!pool || buf_size < sizeof(s5_bufpool_node_t)) return -1;
     pool->buf_size   = buf_size;
     pool->max_cached = max_cached;
-    __atomic_store_n(&pool->cached, 0, __ATOMIC_RELAXED);
+    atomic_store_explicit(&pool->cached, 0, memory_order_relaxed);
     pool->head = S5_NULL;
     pool->lock = ui_MutexNew();
     return (pool->lock != 0) ? 0 : -1;
@@ -22,7 +23,7 @@ void s5_bufpool_fini(s5_bufpool_t *pool) {
         ui_MutexLock(pool->lock);
         s5_bufpool_node_t *cur = pool->head;
         pool->head = S5_NULL;
-        __atomic_store_n(&pool->cached, 0, __ATOMIC_RELAXED);
+        atomic_store_explicit(&pool->cached, 0, memory_order_relaxed);
         ui_MutexUnlock(pool->lock);
 
         while (cur) {
@@ -41,7 +42,7 @@ void *s5_bufpool_get(s5_bufpool_t *pool) {
         s5_bufpool_node_t *node = pool->head;
         if (node) {
             pool->head = node->next;
-            __atomic_fetch_sub(&pool->cached, 1, __ATOMIC_RELAXED);
+            atomic_fetch_sub_explicit(&pool->cached, 1, memory_order_relaxed);
             ui_MutexUnlock(pool->lock);
             return node;
         }
@@ -53,13 +54,13 @@ void *s5_bufpool_get(s5_bufpool_t *pool) {
 void s5_bufpool_put(s5_bufpool_t *pool, void *buf) {
     if (!buf) return;
     if (pool && pool->lock != 0 &&
-        __atomic_load_n(&pool->cached, __ATOMIC_RELAXED) < pool->max_cached) {
+        atomic_load_explicit(&pool->cached, memory_order_relaxed) < pool->max_cached) {
         s5_bufpool_node_t *node = (s5_bufpool_node_t *)buf;
         ui_MutexLock(pool->lock);
-        if (__atomic_load_n(&pool->cached, __ATOMIC_RELAXED) < pool->max_cached) {
+        if (atomic_load_explicit(&pool->cached, memory_order_relaxed) < pool->max_cached) {
             node->next = pool->head;
             pool->head = node;
-            __atomic_fetch_add(&pool->cached, 1, __ATOMIC_RELAXED);
+            atomic_fetch_add_explicit(&pool->cached, 1, memory_order_relaxed);
             ui_MutexUnlock(pool->lock);
             return;
         }

@@ -1,4 +1,5 @@
 #include "freedom.h"
+#include <stdatomic.h>
 #include "ui.h"
 
 #include <arpa/inet.h>
@@ -134,7 +135,7 @@ int freedom_apply_outbound(int fd, int family, int socktype,
                 return -err;
             }
             static _Atomic bool warned_once = false;
-            if (!__atomic_exchange_n(&warned_once, true, __ATOMIC_RELAXED)) {
+            if (!atomic_exchange_explicit(&warned_once, true, memory_order_relaxed)) {
                 S5_LOGW("SO_BINDTODEVICE(%s) failed (%s); falling back to interface source IP bind",
                         cfg->out_iface, strerror(err));
             }

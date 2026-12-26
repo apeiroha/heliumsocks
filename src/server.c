@@ -1,4 +1,5 @@
 #include "server.h"
+#include <stdatomic.h>
 #include "freedom.h"
 #include "socks5.h"
 #include "ui.h"
@@ -196,7 +197,7 @@ static void udp_client_to_remote(uintptr_t arg) {
         return;
     }
 
-    while (!__atomic_load_n(&ctx->stopped, __ATOMIC_ACQUIRE)) {
+    while (!atomic_load_explicit(&ctx->stopped, memory_order_acquire)) {
         struct sockaddr_storage from;
         struct iovec iov = {.iov_base = buf, .iov_len = S5_UDP_MAX_PKT};
         struct msghdr msg;
@@ -230,7 +231,7 @@ static void udp_client_to_remote(uintptr_t arg) {
         ui_MutexLock(ctx->ep_lock);
         memcpy(&ctx->client_ep, &from, msg.msg_namelen);
         ctx->client_ep_len = msg.msg_namelen;
-        __atomic_store_n(&ctx->have_client_ep, true, __ATOMIC_RELEASE);
+        atomic_store_explicit(&ctx->have_client_ep, true, memory_order_release);
         ui_MutexUnlock(ctx->ep_lock);
 
         s5_udp_hdr_t hdr;
@@ -303,7 +304,7 @@ static void udp_remote_to_client(uintptr_t arg) {
 
     uint8_t hdr_buf[S5_MAX_UDP_HDR_LEN];
 
-    while (!__atomic_load_n(&ctx->stopped, __ATOMIC_ACQUIRE)) {
+    while (!atomic_load_explicit(&ctx->stopped, memory_order_acquire)) {
         struct sockaddr_storage from;
         struct iovec iov = {.iov_base = buf, .iov_len = S5_UDP_MAX_PKT};
         struct msghdr msg;
@@ -319,7 +320,7 @@ static void udp_remote_to_client(uintptr_t arg) {
             break;
         }
 
-        if (!__atomic_load_n(&ctx->have_client_ep, __ATOMIC_ACQUIRE)) {
+        if (!atomic_load_explicit(&ctx->have_client_ep, memory_order_acquire)) {
             continue;
         }
 
@@ -436,8 +437,8 @@ static void handle_udp_associate(s5_server_t *srv, int client_fd,
     ctx.expected_port  = req->dst.port;
     ctx.ep_lock        = ui_MutexNew();
     ctx.done_ch        = ui_NewChan(sizeof(uint8_t), (size_t)expected_spawn);
-    __atomic_store_n(&ctx.stopped, false, __ATOMIC_RELAXED);
-    __atomic_store_n(&ctx.have_client_ep, false, __ATOMIC_RELAXED);
+    atomic_store_explicit(&ctx.stopped, false, memory_order_relaxed);
+    atomic_store_explicit(&ctx.have_client_ep, false, memory_order_relaxed);
 
     if (ctx.ep_lock == 0 || ctx.done_ch == 0) {
         if (ctx.ep_lock) ui_MutexFree(ctx.ep_lock);
@@ -473,7 +474,7 @@ static void handle_udp_associate(s5_server_t *srv, int client_fd,
         }
     }
 
-    __atomic_store_n(&ctx.stopped, true, __ATOMIC_RELEASE);
+    atomic_store_explicit(&ctx.stopped, true, memory_order_release);
     (void)shutdown(cli_udp_fd, SHUT_RDWR);
     if (rem_udp4_fd >= 0) (void)shutdown(rem_udp4_fd, SHUT_RDWR);
     if (rem_udp6_fd >= 0) (void)shutdown(rem_udp6_fd, SHUT_RDWR);
@@ -532,16 +533,16 @@ static void handle_client_goro(uintptr_t arg) {
 
 done:
     (void)ui_Close(fd);
-    __atomic_fetch_sub(&srv->active_conns, 1, __ATOMIC_RELAXED);
+    atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_relaxed);
 }
 
 int s5_server_init(s5_server_t *srv, const s5_config_t *cfg) {
     memset(srv, 0, sizeof(*srv));
     srv->cfg = cfg;
     srv->listen_fd = -1;
-    __atomic_store_n(&srv->stopping, false, __ATOMIC_RELAXED);
-    __atomic_store_n(&srv->active_conns, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&srv->total_conns, 0, __ATOMIC_RELAXED);
+    atomic_store_explicit(&srv->stopping, false, memory_order_relaxed);
+    atomic_store_explicit(&srv->active_conns, 0, memory_order_relaxed);
+    atomic_store_explicit(&srv->total_conns, 0, memory_order_relaxed);
 
     if (s5_bufpool_init(&srv->pool, cfg->buf_size, cfg->pool_max_bufs) != 0) {
         S5_LOGE("failed to initialize buffer pool");
@@ -560,7 +561,7 @@ int s5_server_init(s5_server_t *srv, const s5_config_t *cfg) {
 
 void s5_server_request_stop(s5_server_t *srv) {
     if (!srv) return;
-    __atomic_store_n(&srv->stopping, true, __ATOMIC_RELEASE);
+    atomic_store_explicit(&srv->stopping, true, memory_order_release);
     if (srv->listen_fd >= 0) {
         (void)shutdown(srv->listen_fd, SHUT_RDWR);
     }
@@ -575,13 +576,13 @@ void s5_server_run(s5_server_t *srv) {
             srv->cfg->allow_bind ? "on" : "off",
             srv->cfg->max_conns);
 
-    while (!__atomic_load_n(&srv->stopping, __ATOMIC_ACQUIRE)) {
+    while (!atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
         struct sockaddr_storage cli_ss;
         socklen_t cli_len = sizeof(cli_ss);
         int64_t r = ui_Accept(srv->listen_fd, (struct sockaddr *)&cli_ss, &cli_len);
         if (r < 0) {
             int err = s5_io_err(r);
-            if (__atomic_load_n(&srv->stopping, __ATOMIC_ACQUIRE)) break;
+            if (atomic_load_explicit(&srv->stopping, memory_order_acquire)) break;
             if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK) continue;
             if (err == ECONNABORTED) continue;
             S5_LOGW("accept error: %s", strerror(err));
@@ -589,16 +590,16 @@ void s5_server_run(s5_server_t *srv) {
         }
 
         int cli_fd = (int)r;
-        uint32_t cur = __atomic_fetch_add(&srv->active_conns, 1, __ATOMIC_RELAXED) + 1;
+        uint32_t cur = atomic_fetch_add_explicit(&srv->active_conns, 1, memory_order_relaxed) + 1;
         if (cur > srv->cfg->max_conns) {
-            __atomic_fetch_sub(&srv->active_conns, 1, __ATOMIC_RELAXED);
+            atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_relaxed);
             (void)ui_Close(cli_fd);
             continue;
         }
 
         conn_task_t *task = (conn_task_t *)malloc(sizeof(*task));
         if (!task) {
-            __atomic_fetch_sub(&srv->active_conns, 1, __ATOMIC_RELAXED);
+            atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_relaxed);
             (void)ui_Close(cli_fd);
             continue;
         }
@@ -611,16 +612,16 @@ void s5_server_run(s5_server_t *srv) {
         if (ui_TryGo1((void *)handle_client_goro, (uintptr_t)task, &gid) != 0) {
             /* Graceful load shedding under goroutine/memory exhaustion */
             free(task);
-            __atomic_fetch_sub(&srv->active_conns, 1, __ATOMIC_RELAXED);
+            atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_relaxed);
             (void)ui_Close(cli_fd);
             continue;
         }
-        __atomic_fetch_add(&srv->total_conns, 1, __ATOMIC_RELAXED);
+        atomic_fetch_add_explicit(&srv->total_conns, 1, memory_order_relaxed);
     }
 
     S5_LOGI("listener stopped (total_conns=%llu, active=%u)",
-            (unsigned long long)__atomic_load_n(&srv->total_conns, __ATOMIC_RELAXED),
-            __atomic_load_n(&srv->active_conns, __ATOMIC_RELAXED));
+            (unsigned long long)atomic_load_explicit(&srv->total_conns, memory_order_relaxed),
+            atomic_load_explicit(&srv->active_conns, memory_order_relaxed));
 }
 
 void s5_server_fini(s5_server_t *srv) {

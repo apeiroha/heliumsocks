@@ -13,8 +13,14 @@ CFLAGS_COMMON := -std=$(STD) -Wall -Wextra -Wpedantic -Werror=implicit-function-
                  -fno-strict-aliasing -fno-pie
 
 ifeq ($(BUILD),release)
-  CFLAGS_OPT := -O3 -DNDEBUG -fomit-frame-pointer -ffunction-sections -fdata-sections
-  LDFLAGS_OPT := -Wl,--gc-sections -s
+  CFLAGS_OPT := -O3 -DNDEBUG -fomit-frame-pointer -ffunction-sections -fdata-sections -flto
+  # clang 链接 LTO 需要显式 lld（本机以 -23 后缀安装）; gcc 的 -flto 用自带 lto 插件
+  CC_IS_CLANG := $(findstring clang,$(shell $(CC) --version 2>/dev/null | head -1))
+  ifeq ($(CC_IS_CLANG),clang)
+    LDFLAGS_OPT := -flto -fuse-ld=/data/usr/bin/ld.lld-23 -Wl,--gc-sections -s
+  else
+    LDFLAGS_OPT := -flto -Wl,--gc-sections -s
+  endif
 else
   CFLAGS_OPT := -O0 -g3 -fno-omit-frame-pointer
   LDFLAGS_OPT :=
