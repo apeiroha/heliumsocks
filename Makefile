@@ -14,10 +14,18 @@ CFLAGS_COMMON := -std=$(STD) -Wall -Wextra -Wpedantic -Werror=implicit-function-
 
 ifeq ($(BUILD),release)
   CFLAGS_OPT := -O3 -DNDEBUG -fomit-frame-pointer -ffunction-sections -fdata-sections -flto
-  # clang 链接 LTO 需要显式 lld（本机以 -23 后缀安装）; gcc 的 -flto 用自带 lto 插件
+  # clang 链接 LTO 需要显式 lld; gcc 的 -flto 用自带 lto 插件。
+  # 探测 PATH 中可用的 ld.lld（含发行版版本后缀），取名字部分传给
+  # -fuse-ld=<name>（clang 会查找 ld.<name>）。找不到则省略 fuse-ld，
+  # 由 clang 的默认 LTO 插件链接。
+  LLD_NAME := $(firstword $(foreach v,lld lld-23 lld-22 lld-20 lld-19,                 $(if $(shell command -v ld.$(v) 2>/dev/null),$(v),)))
   CC_IS_CLANG := $(findstring clang,$(shell $(CC) --version 2>/dev/null | head -1))
   ifeq ($(CC_IS_CLANG),clang)
-    LDFLAGS_OPT := -flto -fuse-ld=/data/usr/bin/ld.lld-23 -Wl,--gc-sections -s
+    ifneq ($(LLD_NAME),)
+      LDFLAGS_OPT := -flto -fuse-ld=$(LLD_NAME) -Wl,--gc-sections -s
+    else
+      LDFLAGS_OPT := -flto -Wl,--gc-sections -s
+    endif
   else
     LDFLAGS_OPT := -flto -Wl,--gc-sections -s
   endif
