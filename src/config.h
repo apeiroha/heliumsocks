@@ -62,6 +62,7 @@ typedef struct {
     bool      allow_no_auth;
     bool      allow_udp;
     bool      allow_bind;
+    uint32_t  handshake_timeout_ms; /* Incomplete-handshake watchdog (0 = off) */
     s5_user_t users[UI_S5_MAX_USERS];
     size_t    user_count;
 

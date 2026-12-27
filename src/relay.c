@@ -12,9 +12,24 @@ int s5_bufpool_init(s5_bufpool_t *pool, size_t buf_size, uint32_t max_cached) {
     pool->buf_size   = buf_size;
     pool->max_cached = max_cached;
     atomic_store_explicit(&pool->cached, 0, memory_order_relaxed);
+    atomic_store_explicit(&pool->in_use, 0, memory_order_relaxed);
     pool->head = S5_NULL;
     pool->lock = ui_MutexNew();
     return (pool->lock != 0) ? 0 : -1;
+}
+
+/* Block until all checked-out buffers are back (bounded wait), so that
+ * fini never frees the pool while a draining relay goroutine is still
+ * about to s5_bufpool_put — that was the shutdown use-after-free. */
+void s5_bufpool_drain(s5_bufpool_t *pool, uint32_t timeout_ms) {
+    if (!pool) return;
+    for (uint32_t waited = 0; waited < timeout_ms; waited += 10) {
+        if (atomic_load_explicit(&pool->in_use, memory_order_acquire) == 0)
+            return;
+        ui_Sleep(10);
+    }
+    S5_LOGW("bufpool drain timeout with %d buffer(s) still checked out",
+            atomic_load_explicit(&pool->in_use, memory_order_acquire));
 }
 
 void s5_bufpool_fini(s5_bufpool_t *pool) {
@@ -44,15 +59,19 @@ void *s5_bufpool_get(s5_bufpool_t *pool) {
             pool->head = node->next;
             atomic_fetch_sub_explicit(&pool->cached, 1, memory_order_relaxed);
             ui_MutexUnlock(pool->lock);
+            atomic_fetch_add_explicit(&pool->in_use, 1, memory_order_relaxed);
             return node;
         }
         ui_MutexUnlock(pool->lock);
     }
-    return malloc(pool->buf_size);
+    void *fresh = malloc(pool->buf_size);
+    if (fresh) atomic_fetch_add_explicit(&pool->in_use, 1, memory_order_relaxed);
+    return fresh;
 }
 
 void s5_bufpool_put(s5_bufpool_t *pool, void *buf) {
     if (!buf) return;
+    if (pool) atomic_fetch_sub_explicit(&pool->in_use, 1, memory_order_relaxed);
     if (pool && pool->lock != 0 &&
         atomic_load_explicit(&pool->cached, memory_order_relaxed) < pool->max_cached) {
         s5_bufpool_node_t *node = (s5_bufpool_node_t *)buf;

@@ -74,6 +74,7 @@ void s5_config_init_defaults(s5_config_t *cfg) {
     cfg->max_conns          = UI_S5_DEFAULT_MAX_CONNS;
     cfg->connect_timeout_ms = 10000;
     cfg->idle_timeout_ms    = 300000;
+    cfg->handshake_timeout_ms = 10000;
 
     cfg->log_level          = S5_LOG_INFO;
 }
@@ -155,6 +156,8 @@ void s5_config_print_usage(const char *prog) {
         "      --yield-io-mask N    Yield after N consecutive I/O completions (default: 255)\n"
         "      --connect-timeout N  Outbound connect timeout in ms (default: 10000)\n"
         "      --idle-timeout N     Idle timeout in ms (default: 300000)\n"
+        "      --handshake-timeout N  Incomplete SOCKS5 handshake timeout in ms\n"
+        "                            (0 = off, default: 10000)\n"
         "\n"
         "Logging:\n"
         "      --log-level LEVEL    error | warn | info | debug (default: info)\n"
@@ -185,6 +188,7 @@ enum {
     OPT_YIELD_IO_MASK,
     OPT_CONNECT_TIMEOUT,
     OPT_IDLE_TIMEOUT,
+    OPT_HANDSHAKE_TIMEOUT,
     OPT_LOG_LEVEL,
 };
 
@@ -218,6 +222,7 @@ int s5_config_parse_args(s5_config_t *cfg, int argc, char **argv) {
         {"yield-io-mask",   required_argument, S5_NULL, OPT_YIELD_IO_MASK},
         {"connect-timeout", required_argument, S5_NULL, OPT_CONNECT_TIMEOUT},
         {"idle-timeout",    required_argument, S5_NULL, OPT_IDLE_TIMEOUT},
+        {"handshake-timeout", required_argument, S5_NULL, OPT_HANDSHAKE_TIMEOUT},
         {"log-level",       required_argument, S5_NULL, OPT_LOG_LEVEL},
         {S5_NULL, 0, S5_NULL, 0},
     };
@@ -338,6 +343,9 @@ int s5_config_parse_args(s5_config_t *cfg, int argc, char **argv) {
             break;
         case OPT_IDLE_TIMEOUT:
             if (parse_u32(optarg, 0, 86400000, &cfg->idle_timeout_ms) != 0) return -1;
+            break;
+        case OPT_HANDSHAKE_TIMEOUT:
+            if (parse_u32(optarg, 0, 3600000, &cfg->handshake_timeout_ms) != 0) return -1;
             break;
         case OPT_LOG_LEVEL:
             if (strcmp(optarg, "error") == 0) cfg->log_level = S5_LOG_ERROR;

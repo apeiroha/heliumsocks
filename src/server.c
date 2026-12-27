@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 enum { S5_UDP_MAX_PKT = 65507 };
@@ -183,6 +184,9 @@ typedef struct {
     uint64_t                done_ch;
 } udp_assoc_ctx_t;
 
+/* Heap-allocated per-spawn argument. Lives as long as the association ctx
+ * (freed by the control path after all relay goroutines have acked via
+ * done_ch), so relay goroutines never hold a pointer into a stack frame. */
 typedef struct {
     udp_assoc_ctx_t *ctx;
     int              remote_fd;
@@ -428,33 +432,45 @@ static void handle_udp_associate(s5_server_t *srv, int client_fd,
 
     int expected_spawn = 1 + (rem_udp4_fd >= 0 ? 1 : 0) + (rem_udp6_fd >= 0 ? 1 : 0);
 
-    udp_assoc_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.client_udp_fd  = cli_udp_fd;
-    ctx.remote_udp4_fd = rem_udp4_fd;
-    ctx.remote_udp6_fd = rem_udp6_fd;
-    ctx.ctrl_peer      = *ctrl_peer;
-    ctx.expected_port  = req->dst.port;
-    ctx.ep_lock        = ui_MutexNew();
-    ctx.done_ch        = ui_NewChan(sizeof(uint8_t), (size_t)expected_spawn);
-    atomic_store_explicit(&ctx.stopped, false, memory_order_relaxed);
-    atomic_store_explicit(&ctx.have_client_ep, false, memory_order_relaxed);
-
-    if (ctx.ep_lock == 0 || ctx.done_ch == 0) {
-        if (ctx.ep_lock) ui_MutexFree(ctx.ep_lock);
-        if (ctx.done_ch) ui_ChanFree(ctx.done_ch);
+    /* Heap-allocate the shared association context: relay goroutines hold
+     * pointers into it for the whole association lifetime, so a stack
+     * frame is the wrong home (fragile against future control-flow edits
+     * and invisible to lifetime reasoning). Freed below after the
+     * ChanRecv barrier confirms every spawned goroutine has exited. */
+    udp_assoc_ctx_t *ctx = malloc(sizeof(*ctx));
+    if (!ctx) {
         (void)ui_Close(cli_udp_fd);
         if (rem_udp4_fd >= 0) (void)ui_Close(rem_udp4_fd);
         if (rem_udp6_fd >= 0) (void)ui_Close(rem_udp6_fd);
         return;
     }
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->client_udp_fd  = cli_udp_fd;
+    ctx->remote_udp4_fd = rem_udp4_fd;
+    ctx->remote_udp6_fd = rem_udp6_fd;
+    ctx->ctrl_peer      = *ctrl_peer;
+    ctx->expected_port  = req->dst.port;
+    ctx->ep_lock        = ui_MutexNew();
+    ctx->done_ch        = ui_NewChan(sizeof(uint8_t), (size_t)expected_spawn);
+    atomic_store_explicit(&ctx->stopped, false, memory_order_relaxed);
+    atomic_store_explicit(&ctx->have_client_ep, false, memory_order_relaxed);
 
-    udp_rem_arg_t rarg4 = {.ctx = &ctx, .remote_fd = rem_udp4_fd};
-    udp_rem_arg_t rarg6 = {.ctx = &ctx, .remote_fd = rem_udp6_fd};
+    if (ctx->ep_lock == 0 || ctx->done_ch == 0) {
+        if (ctx->ep_lock) ui_MutexFree(ctx->ep_lock);
+        if (ctx->done_ch) ui_ChanFree(ctx->done_ch);
+        (void)ui_Close(cli_udp_fd);
+        if (rem_udp4_fd >= 0) (void)ui_Close(rem_udp4_fd);
+        if (rem_udp6_fd >= 0) (void)ui_Close(rem_udp6_fd);
+        free(ctx);
+        return;
+    }
+
+    udp_rem_arg_t rarg4 = {.ctx = ctx, .remote_fd = rem_udp4_fd};
+    udp_rem_arg_t rarg6 = {.ctx = ctx, .remote_fd = rem_udp6_fd};
 
     int spawned = 0;
     uint64_t gid = 0;
-    if (ui_TryGo1((void *)udp_client_to_remote, (uintptr_t)&ctx, &gid) == 0) spawned++;
+    if (ui_TryGo1((void *)udp_client_to_remote, (uintptr_t)ctx, &gid) == 0) spawned++;
     if (rem_udp4_fd >= 0 &&
         ui_TryGo1((void *)udp_remote_to_client, (uintptr_t)&rarg4, &gid) == 0) spawned++;
     if (rem_udp6_fd >= 0 &&
@@ -474,21 +490,90 @@ static void handle_udp_associate(s5_server_t *srv, int client_fd,
         }
     }
 
-    atomic_store_explicit(&ctx.stopped, true, memory_order_release);
+    atomic_store_explicit(&ctx->stopped, true, memory_order_release);
     (void)shutdown(cli_udp_fd, SHUT_RDWR);
     if (rem_udp4_fd >= 0) (void)shutdown(rem_udp4_fd, SHUT_RDWR);
     if (rem_udp6_fd >= 0) (void)shutdown(rem_udp6_fd, SHUT_RDWR);
 
+    /* Barrier: every spawned goroutine acks via done_ch before exiting,
+     * so after this loop nothing references ctx and it can be freed. */
     for (int i = 0; i < spawned; i++) {
         uint8_t sig = 0;
-        ui_ChanRecv(ctx.done_ch, &sig);
+        ui_ChanRecv(ctx->done_ch, &sig);
     }
 
     (void)ui_Close(cli_udp_fd);
     if (rem_udp4_fd >= 0) (void)ui_Close(rem_udp4_fd);
     if (rem_udp6_fd >= 0) (void)ui_Close(rem_udp6_fd);
-    ui_MutexFree(ctx.ep_lock);
-    ui_ChanFree(ctx.done_ch);
+    ui_MutexFree(ctx->ep_lock);
+    ui_ChanFree(ctx->done_ch);
+    free(ctx);
+}
+
+/* ── Handshake timeout watchdog ──
+ *
+ * One global goroutine scans a fixed slot table every 200ms and
+ * shutdown(2)s any connection still inside its SOCKS5 handshake past the
+ * deadline. The client goroutine owns its fd throughout (the watchdog
+ * only shutdowns, never closes) and unregisters its slot *before*
+ * ui_Close, so a stale fd number can never be shutdown after reuse.
+ * Slots are handed out from a mutex-guarded free stack: two lock ops per
+ * connection, no per-connection goroutine or timer. */
+#define S5_HS_TABLE     8192
+#define S5_HS_SCAN_MS   200
+
+typedef struct {
+    int     fd;
+    int64_t deadline_ms;
+    int     used;
+} s5_hs_slot_t;
+
+static s5_hs_slot_t g_hs_slots[S5_HS_TABLE];
+static int          g_hs_free_stack[S5_HS_TABLE];
+static int          g_hs_free_top = -1;
+static uint64_t     g_hs_lock; /* ui_MutexNew() */
+
+static int64_t hs_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int hs_register(int fd, int64_t timeout_ms) {
+    int idx = -1;
+    ui_MutexLock(g_hs_lock);
+    if (g_hs_free_top >= 0) {
+        idx = g_hs_free_stack[g_hs_free_top--];
+        g_hs_slots[idx].fd          = fd;
+        g_hs_slots[idx].deadline_ms = hs_now_ms() + timeout_ms;
+        g_hs_slots[idx].used        = 1;
+    }
+    ui_MutexUnlock(g_hs_lock);
+    return idx; /* -1 = table full: connection runs without protection */
+}
+
+static void hs_unregister(int idx) {
+    if (idx < 0) return;
+    ui_MutexLock(g_hs_lock);
+    g_hs_slots[idx].used = 0;
+    g_hs_free_stack[++g_hs_free_top] = idx;
+    ui_MutexUnlock(g_hs_lock);
+}
+
+static void hs_watchdog_goro(uintptr_t arg) {
+    s5_server_t *srv = (s5_server_t *)arg;
+    while (!atomic_load_explicit(&srv->stopping, memory_order_acquire)) {
+        ui_Sleep(S5_HS_SCAN_MS);
+        if (atomic_load_explicit(&srv->stopping, memory_order_acquire)) break;
+        int64_t now = hs_now_ms();
+        ui_MutexLock(g_hs_lock);
+        for (int i = 0; i < S5_HS_TABLE; i++) {
+            if (!g_hs_slots[i].used) continue;
+            if (now >= g_hs_slots[i].deadline_ms)
+                (void)shutdown(g_hs_slots[i].fd, SHUT_RDWR);
+        }
+        ui_MutexUnlock(g_hs_lock);
+    }
 }
 
 static void handle_client_goro(uintptr_t arg) {
@@ -497,6 +582,12 @@ static void handle_client_goro(uintptr_t arg) {
     int fd            = task->client_fd;
     struct sockaddr_storage peer = task->client_addr;
     free(task);
+
+    /* Register for the handshake watchdog: torn down in every exit path
+     * below (unregister happens before ui_Close, see `done:`). */
+    int hs_slot = -1;
+    if (srv->cfg->handshake_timeout_ms > 0)
+        hs_slot = hs_register(fd, srv->cfg->handshake_timeout_ms);
 
     if (srv->cfg->tcp_nodelay) {
         int one = 1;
@@ -516,6 +607,11 @@ static void handle_client_goro(uintptr_t arg) {
         goto done;
     }
 
+    /* Handshake over: command handling (relay/BIND/UDP) is not covered by
+     * the handshake watchdog. */
+    hs_unregister(hs_slot);
+    hs_slot = -1;
+
     switch (req.cmd) {
     case S5_CMD_CONNECT:
         handle_connect(srv, fd, &req);
@@ -532,6 +628,9 @@ static void handle_client_goro(uintptr_t arg) {
     }
 
 done:
+    /* Unregister BEFORE ui_Close: the watchdog only shutdowns fds it finds
+     * registered, so a closed-and-reused fd number can never be hit. */
+    hs_unregister(hs_slot);
     (void)ui_Close(fd);
     atomic_fetch_sub_explicit(&srv->active_conns, 1, memory_order_relaxed);
 }
@@ -546,6 +645,19 @@ int s5_server_init(s5_server_t *srv, const s5_config_t *cfg) {
 
     if (s5_bufpool_init(&srv->pool, cfg->buf_size, cfg->pool_max_bufs) != 0) {
         S5_LOGE("failed to initialize buffer pool");
+        return -1;
+    }
+
+    /* Handshake watchdog state: slot freelist + mutex. */
+    g_hs_lock = ui_MutexNew();
+    g_hs_free_top = -1;
+    for (int i = S5_HS_TABLE - 1; i >= 0; i--)
+        g_hs_free_stack[++g_hs_free_top] = i;
+    if (cfg->handshake_timeout_ms > 0 &&
+        ui_TryGo1((void *)hs_watchdog_goro, (uintptr_t)srv, S5_NULL) != 0) {
+        S5_LOGE("failed to spawn handshake watchdog");
+        ui_MutexFree(g_hs_lock);
+        s5_bufpool_fini(&srv->pool);
         return -1;
     }
 
@@ -630,5 +742,9 @@ void s5_server_fini(s5_server_t *srv) {
         (void)close(srv->listen_fd);
         srv->listen_fd = -1;
     }
+    /* Give in-flight relay goroutines a bounded grace period to return
+     * their buffers before the pool (and its mutex) is freed. */
+    s5_bufpool_drain(&srv->pool, 2000);
     s5_bufpool_fini(&srv->pool);
+    ui_MutexFree(g_hs_lock);
 }
