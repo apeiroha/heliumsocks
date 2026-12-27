@@ -869,8 +869,10 @@ ui_schedule(void)
      * cg->rsp holds the stack pointer it switched out with, so this is
      * a LOWER BOUND on the pages it touched, not the peak: a goroutine
      * that recursed and returned comes back near the top before it
-     * switches out.  It feeds the stack memory budget's estimate and
-     * nothing else - the trim always covers the committed region. */
+     * switches out (ui_stack_grow also records fault depth, covering
+     * the deep-then-unwind case).  It feeds the stack memory budget's
+     * estimate and nothing else - the trim always covers the committed
+     * region and the slot's true RW extent. */
     if (cg && cg->rsp && cg->stack_base)
     {
         uintptr_t sp = (uintptr_t)cg->rsp;
@@ -1841,6 +1843,15 @@ int64_t
 ui_NVCPUs(void)
 {
     return g_ui_sched.nvcpus;
+}
+
+int64_t
+ui_LiveGoroCount(void)
+{
+    /* active_count is incremented once per accepted spawn and decremented
+     * once per recycle, on every ui_goro_recycle branch; pooled goros
+     * (including the Init warm pool) never pass through it. */
+    return atomic_load(&g_ui_sched.active_count);
 }
 
 void
