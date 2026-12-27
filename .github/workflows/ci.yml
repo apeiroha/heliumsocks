@@ -130,6 +130,6 @@ jobs:
             wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s 23 clang lld
           fi
       - name: Build (ASAN)
-        run: make CC=clang-23 STD=c11 BUILD=release EXTRA_CFLAGS="-fsanitize=address -g"
+        run: make CC=clang-23 STD=c11 BUILD=release EXTRA_CFLAGS="-fsanitize=address -g" EXTRA_LDFLAGS="-fsanitize=address"
       - name: Codec tests under ASAN
         run: ASAN_OPTIONS=detect_leaks=1 make test CC=clang-23 STD=c11
