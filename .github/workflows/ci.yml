@@ -61,7 +61,7 @@ jobs:
       - name: ccache stats
         run: ccache -s | head -6
       - name: Codec tests
-        run: make test
+        run: make test CC=clang-23 STD=c11
 
   e2e:
     name: e2e (Go, protocol + relay matrix)
