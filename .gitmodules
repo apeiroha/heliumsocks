@@ -1,0 +1,3 @@
+[submodule "heliumsocks/third_party/ui"]
+	path = heliumsocks/third_party/ui
+	url = https://github.com/apeiroha/ui.git
